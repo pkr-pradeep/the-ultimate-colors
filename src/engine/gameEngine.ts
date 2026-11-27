@@ -19,7 +19,7 @@ import {
 import { getBiddingSequence, validateAllBids, validateIndividualBid, validatePartnershipBid } from './bidding';
 import { getLegalCards, validateCardPlay } from './cardPlay';
 import { determineTrickWinner } from './trickWinner';
-import { calculateHandScores } from './scoring';
+import { calculateHandScores, calculatePartnershipScore } from './scoring';
 import { evaluateMatchStatus } from './match';
 import { evaluateShowHand, ShowHandAnalysis, verifyUserSelectedCards } from './showHand';
 
@@ -568,6 +568,52 @@ export function executeCardPlay(state: GameState, playerId: PlayerId, card: Card
   };
 }
 
+export function checkMatchWinningEarlyTermination(
+  matchConfig: MatchConfig,
+  trickNumber: number,
+  t1Bid: number,
+  t1Won: number,
+  t1MatchScore: number,
+  t2Bid: number,
+  t2Won: number,
+  t2MatchScore: number,
+  preferredWinnerTeamId?: TeamId
+): { isMatchWinningTermination: boolean; winningTeamId: TeamId | null } {
+  if (trickNumber >= 13) {
+    return { isMatchWinningTermination: false, winningTeamId: null };
+  }
+
+  const target = matchConfig.mode === 'default_points' ? 100 : matchConfig.targetPoints;
+
+  const t1Res = calculatePartnershipScore(t1Bid, t1Won);
+  const t2Res = calculatePartnershipScore(t2Bid, t2Won);
+
+  const t1Proj = t1MatchScore + t1Res.scoreDelta;
+  const t2Proj = t2MatchScore + t2Res.scoreDelta;
+
+  const t1CanWin = t1Won >= t1Bid && t1Proj >= target;
+  const t2CanWin = t2Won >= t2Bid && t2Proj >= target;
+
+  if (!t1CanWin && !t2CanWin) {
+    return { isMatchWinningTermination: false, winningTeamId: null };
+  }
+
+  if (t1CanWin && t2CanWin) {
+    if (preferredWinnerTeamId) {
+      return { isMatchWinningTermination: true, winningTeamId: preferredWinnerTeamId };
+    }
+    if (t1Proj > t2Proj) return { isMatchWinningTermination: true, winningTeamId: 'team1' };
+    if (t2Proj > t1Proj) return { isMatchWinningTermination: true, winningTeamId: 'team2' };
+    return { isMatchWinningTermination: true, winningTeamId: 'team1' };
+  }
+
+  if (t1CanWin) {
+    return { isMatchWinningTermination: true, winningTeamId: 'team1' };
+  }
+
+  return { isMatchWinningTermination: true, winningTeamId: 'team2' };
+}
+
 /**
  * Shared internal helper that computes hand scores once, updates cumulative match scores,
  * evaluates overall match winner, and transitions cleanly out of active play.
@@ -583,28 +629,60 @@ function finalizeHandWithScoring(
     matchStatus: ReturnType<typeof evaluateMatchStatus>;
   }) => string,
   earlyTerminationReason: string | null = null,
-  earlyTerminationNotification: EarlyTerminationNotification | null = null
+  earlyTerminationNotification: EarlyTerminationNotification | null = null,
+  preferredWinnerTeamId?: TeamId
 ): GameState {
-  const scores = calculateHandScores(
+  const t1Res = calculatePartnershipScore(
     partnerships.team1.totalBid,
-    partnerships.team1.tricksWon,
+    partnerships.team1.tricksWon
+  );
+  const t2Res = calculatePartnershipScore(
     partnerships.team2.totalBid,
     partnerships.team2.tricksWon
   );
 
-  const team1NewScore = partnerships.team1.matchScore + scores.team1.scoreDelta;
-  const team2NewScore = partnerships.team2.matchScore + scores.team2.scoreDelta;
+  const matchWinCheck = preferredWinnerTeamId
+    ? { isMatchWinningTermination: true, winningTeamId: preferredWinnerTeamId }
+    : checkMatchWinningEarlyTermination(
+        state.matchConfig,
+        state.trickNumber,
+        partnerships.team1.totalBid,
+        partnerships.team1.tricksWon,
+        partnerships.team1.matchScore,
+        partnerships.team2.totalBid,
+        partnerships.team2.tricksWon,
+        partnerships.team2.matchScore
+      );
+
+  let team1Delta = t1Res.scoreDelta;
+  let team2Delta = t2Res.scoreDelta;
+  let forcedMatchWinner: TeamId | 'tie' | null = null;
+  let finalReason = earlyTerminationReason;
+
+  if (matchWinCheck.isMatchWinningTermination && matchWinCheck.winningTeamId) {
+    forcedMatchWinner = matchWinCheck.winningTeamId;
+    if (forcedMatchWinner === 'team1') {
+      team2Delta = t2Res.scoreDelta + partnerships.team2.tricksWon;
+      finalReason = finalReason || `Match won early: Team 1 fulfilled its bid and reached the target score.`;
+    } else {
+      team1Delta = t1Res.scoreDelta + partnerships.team1.tricksWon;
+      finalReason = finalReason || `Match won early: Team 2 fulfilled its bid and reached the target score.`;
+    }
+  }
+
+  const team1NewScore = partnerships.team1.matchScore + team1Delta;
+  const team2NewScore = partnerships.team2.matchScore + team2Delta;
 
   const finalPartnerships: GameState['partnerships'] = {
     team1: {
       ...partnerships.team1,
       matchScore: team1NewScore,
-      roundScoreHistory: [...partnerships.team1.roundScoreHistory, scores.team1.scoreDelta],
+      roundScoreHistory: [...partnerships.team1.roundScoreHistory, team1Delta],
     },
     team2: {
       ...partnerships.team2,
       matchScore: team2NewScore,
-      roundScoreHistory: [...partnerships.team2.roundScoreHistory, scores.team2.scoreDelta],
+      roundScoreHistory: [...partnerships.team2.roundScoreHistory, team2Delta],
     },
   };
 
@@ -616,6 +694,9 @@ function finalizeHandWithScoring(
     state.isTimeExpired
   );
 
+  const finalMatchWinner = forcedMatchWinner || matchStatus.winner;
+  const isMatchOver = Boolean(forcedMatchWinner) || matchStatus.isMatchOver;
+
   return {
     ...state,
     players,
@@ -623,15 +704,15 @@ function finalizeHandWithScoring(
     currentTrick: [],
     trickHistory,
     lastTrickWinner: null,
-    isTimerRunning: matchStatus.isMatchOver ? false : state.isTimerRunning,
-    phase: matchStatus.isMatchOver ? 'match_completed' : 'round_summary',
-    matchWinner: matchStatus.winner,
-    earlyTerminationReason,
+    isTimerRunning: isMatchOver ? false : state.isTimerRunning,
+    phase: isMatchOver ? 'match_completed' : 'round_summary',
+    matchWinner: finalMatchWinner,
+    earlyTerminationReason: finalReason,
     earlyTerminationNotification,
     statusMessage: buildStatusMessage({
-      team1Delta: scores.team1.scoreDelta,
-      team2Delta: scores.team2.scoreDelta,
-      matchStatus,
+      team1Delta,
+      team2Delta,
+      matchStatus: { isMatchOver, winner: finalMatchWinner, reason: matchStatus.reason },
     }),
   };
 }
@@ -694,6 +775,37 @@ export function resolveCompletedTrick(state: GameState): GameState {
   );
 
   const isFinalTrick = state.trickNumber >= 13;
+
+  const matchWinCheck = checkMatchWinningEarlyTermination(
+    state.matchConfig,
+    state.trickNumber,
+    updatedPartnerships.team1.totalBid,
+    updatedPartnerships.team1.tricksWon,
+    updatedPartnerships.team1.matchScore,
+    updatedPartnerships.team2.totalBid,
+    updatedPartnerships.team2.tricksWon,
+    updatedPartnerships.team2.matchScore,
+    winnerTeamId
+  );
+
+  if (!isFinalTrick && matchWinCheck.isMatchWinningTermination && matchWinCheck.winningTeamId) {
+    const winningTeamId = matchWinCheck.winningTeamId;
+    const winningName = updatedPartnerships[winningTeamId].name;
+    const reason = `Match won early after Trick ${state.trickNumber} of 13: ${winningName} fulfilled its bid and reached the configured match-winning target.`;
+
+    return finalizeHandWithScoring(
+      state,
+      updatedPlayers,
+      updatedPartnerships,
+      updatedHistory,
+      ({ team1Delta, team2Delta, matchStatus }) => {
+        return `Match finished! ${matchStatus.reason} Team A: ${team1Delta > 0 ? '+' : ''}${team1Delta} pts, Team B: ${team2Delta > 0 ? '+' : ''}${team2Delta} pts.`;
+      },
+      reason,
+      null,
+      winningTeamId
+    );
+  }
   const isEarlyFailureTermination = !isFinalTrick && contractEval.shouldTerminateOnFailure;
 
   // Terminate when all 13 tricks are played OR when both contracts are determined with at least one failure

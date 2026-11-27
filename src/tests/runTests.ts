@@ -1812,13 +1812,105 @@ export function runAllTests(): { passedCount: number; totalCount: number; result
     assert(once.partnerships.team1.roundScoreHistory.length === 1, 'Score applied strictly once');
   });
 
+  // ================= MATCH-WINNING EARLY TERMINATION TESTS (98-102) =================
+  test(98, 'Match-winning early termination: Team 1 fulfills bid and reaches target before Trick 13 -> match ends immediately', () => {
+    const state = buildCompletedTrickState({
+      trickNumber: 10,
+      team1Bid: 6,
+      team1TricksBefore: 5,
+      team2Bid: 6,
+      team2TricksBefore: 3,
+      winnerId: 'south', // Team 1 reaches 6 tricks won (fulfills bid 6). Match score 95 + 6 = 101 >= 100 target!
+      team1MatchScore: 95,
+      team2MatchScore: 40,
+      targetPoints: 100,
+    });
+    const next = resolveCompletedTrick(state);
+    assert(next.phase === 'match_completed', `Expected match_completed, got ${next.phase}`);
+    assert(next.matchWinner === 'team1', 'Team 1 must win the match');
+    assert(next.trickHistory.length === 1, 'Match ended immediately without playing remaining 3 tricks');
+  });
+
+  test(99, 'Match-winning early termination: Team 2 fulfills bid and reaches target before Trick 13 -> match ends immediately', () => {
+    const state = buildCompletedTrickState({
+      trickNumber: 10,
+      team1Bid: 6,
+      team1TricksBefore: 4,
+      team2Bid: 6,
+      team2TricksBefore: 5,
+      winnerId: 'east', // Team 2 wins trick and reaches 6 tricks won (fulfills bid 6). Match score 96 + 6 = 102 >= 100 target!
+      team1MatchScore: 50,
+      team2MatchScore: 96,
+      targetPoints: 100,
+    });
+    const next = resolveCompletedTrick(state);
+    assert(next.phase === 'match_completed', `Expected match_completed, got ${next.phase}`);
+    assert(next.matchWinner === 'team2', 'Team 2 must win the match');
+    assert(next.trickHistory.length === 1, 'Match ended immediately without playing remaining 3 tricks');
+  });
+
+  test(100, 'Match-winning early termination: If both teams are capable, trick winner team reaching target wins first', () => {
+    const state = buildCompletedTrickState({
+      trickNumber: 10,
+      team1Bid: 5,
+      team1TricksBefore: 4,
+      team2Bid: 5,
+      team2TricksBefore: 4,
+      winnerId: 'south', // Team 1 wins trick 10 -> 5 tricks won; match score 96 + 5 = 101. Team 2 at 4 tricks won; match score 96 + 5 = 101 if won. But Team 1 won this trick.
+      team1MatchScore: 96,
+      team2MatchScore: 96,
+      targetPoints: 100,
+    });
+    const next = resolveCompletedTrick(state);
+    assert(next.phase === 'match_completed', 'Match must complete');
+    assert(next.matchWinner === 'team1', 'First team to fulfill bid and reach target (trick winner team1) wins');
+  });
+
+  test(101, 'Match-winning early termination: Losing team receives special scoring (normal score + actual tricks won)', () => {
+    const state = buildCompletedTrickState({
+      trickNumber: 10,
+      team1Bid: 6,
+      team1TricksBefore: 5,
+      team2Bid: 6,
+      team2TricksBefore: 3,
+      winnerId: 'south', // Team 1 wins trick 10 -> 6 tricks won, +6 pts -> match score 95 + 6 = 101.
+      team1MatchScore: 95,
+      team2MatchScore: 40,
+      targetPoints: 100,
+    });
+    // Team 2 had 3 tricks won, bid 6. Normal score for Team 2: failed contract (-6).
+    // With special scoring: -6 + 3 = -3 points added to Team 2's match score (40 + (-3) = 37).
+    const next = resolveCompletedTrick(state);
+    assert(next.phase === 'match_completed', 'Match completed');
+    assert(next.partnerships.team2.matchScore === 37, `Losing team score should be 40 - 6 + 3 = 37, got ${next.partnerships.team2.matchScore}`);
+  });
+
+  test(102, 'Match-winning early termination: Special scoring applies exclusively to match-winning scenario and not ordinary early termination summaries', () => {
+    // Ordinary early termination (Team 1 fails, Team B succeeds, but neither reaches target 100)
+    const state = buildCompletedTrickState({
+      trickNumber: 11,
+      team1Bid: 7,
+      team1TricksBefore: 3, // max 3 + 2 = 5 < 7 (failed)
+      team2Bid: 5,
+      team2TricksBefore: 5, // succeeded
+      winnerId: 'west',
+      team1MatchScore: 20,
+      team2MatchScore: 30,
+      targetPoints: 100,
+    });
+    const next = resolveCompletedTrick(state);
+    assert(next.phase === 'round_summary', `Ordinary early termination reaches round_summary, got phase '${next.phase}'`);
+    // Team 1 failed bid 7 (won 3 tricks): normal score delta is -7 (not -7 + 3 = -4)
+    assert(next.partnerships.team1.matchScore === 13, `Ordinary failed contract score should be 20 - 7 = 13, got ${next.partnerships.team1.matchScore}`);
+  });
+
   const passedCount = results.filter(r => r.passed).length;
   return { passedCount, totalCount: results.length, results };
 }
 
 // If executed via node / tsx directly in command line
 if (typeof process !== 'undefined' && process.argv && process.argv[1]?.includes('runTests')) {
-  console.log('Running Universal Joker 97 Automated Engine Tests...\n');
+  console.log('Running Universal Joker 102 Automated Engine Tests...\n');
   const outcome = runAllTests();
   for (const r of outcome.results) {
     if (r.passed) {
